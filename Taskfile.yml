@@ -4,8 +4,15 @@
 version: "3"
 
 env:
-  IMAGE: playtronos
-  PUBLIC_IMAGE: playtron-os
+  # The container repository that images are pushed to and pulled from:
+  # ${REGISTRY}/${PROJECT}/${IMAGE}. Each value can be overridden with an
+  # environment variable of the same name.
+  REGISTRY: '{{.REGISTRY | default "ghcr.io"}}'
+  PROJECT: '{{.PROJECT | default "playtron-os"}}'
+  IMAGE: '{{.IMAGE | default "playtron-os"}}'
+  # Tag applied to development uploads for QA, before they are released as 'latest'.
+  TESTING_TAG: testing
+  RELEASE_TAG: latest
   # Default to 'podman build --no-cache' unless this environment variable is defined.
   CACHE: "{{ if not .CACHE }}--no-cache{{ end }}"
 
@@ -22,15 +29,16 @@ tasks:
       - echo -e "[local]\nname=local\nbaseurl=file:///tmp/repo\nenabled=1\nrepo_gpgcheck=0\ngpgcheck=0" > local.repo
 
   container-image:auth:
-    desc: Authenticate with the container registry.
+    desc: >-
+      Authenticate with the container registry. For GHCR, REGISTRY_USER is a GitHub
+      username and REGISTRY_PASSWORD a token with the write:packages scope.
     preconditions:
-      - sh: test -n "$REGISTRY"
-        msg: "A value for REGISTRY must be provided"
-      - sh: test -n "$REGISTRY_TOKEN"
-        msg: "A value for REGISTRY_TOKEN must be provided"
+      - sh: test -n "$REGISTRY_USER"
+        msg: "A value for REGISTRY_USER must be provided"
+      - sh: test -n "$REGISTRY_PASSWORD"
+        msg: "A value for REGISTRY_PASSWORD must be provided"
     cmds:
-      - mkdir -p ${XDG_RUNTIME_DIR}/containers
-      - echo "{ \"auths\":{ \"${REGISTRY}\":{ \"auth\":\"${REGISTRY_TOKEN}\" } } }" > "${XDG_RUNTIME_DIR}/containers/auth.json"
+      - echo "${REGISTRY_PASSWORD}" | podman login "${REGISTRY}" --username "${REGISTRY_USER}" --password-stdin
 
   container-image:build:unstable:
     desc: Build the OCI container image using the latest upstream.
@@ -53,18 +61,15 @@ tasks:
       - podman build {{.CACHE}} --tag ${IMAGE}:${TAG} --file containerfiles/stable .
 
   container-image:push:
-    desc: Push the OCI container image to the container registry.
+    desc: Push a development build to the container registry with its version tag and the `testing` tag.
     preconditions:
-      - sh: test -n "$REGISTRY"
-        msg: "A value for REGISTRY must be provided"
-      - sh: grep "${REGISTRY}" "${XDG_RUNTIME_DIR}/containers/auth.json"
+      - sh: podman login --get-login "${REGISTRY}"
         msg: "Please use `container-image:auth` to authenticate with the registry"
       - sh: test -n "$TAG"
         msg: "A value for TAG must be provided"
-      - sh: test -n "$PROJECT"
-        msg: "A value for PROJECT must be provided"
     cmds:
       - podman push ${IMAGE}:${TAG} ${REGISTRY}/${PROJECT}/${IMAGE}:${TAG}
+      - podman push ${IMAGE}:${TAG} ${REGISTRY}/${PROJECT}/${IMAGE}:${TESTING_TAG}
 
   container-image:deploy:
     desc: Deploy a locally built container image to a device over SSH
@@ -87,29 +92,32 @@ tasks:
       - ssh -t {{.SSH_USER}}@{{.SSH_HOST}} 'sudo LANG="en_US.UTF-8" LC_ALL="en_US.UTF-8" bootc switch --transport oci-archive /var/tmp/{{.IMAGE}}-{{.TAG}}.oci'
 
   container-image:release:
-    desc: Release the OCI container image by tagging it as `latest` in the container registry.
+    desc: >-
+      Release a QA'd build by tagging it as `latest` in the container registry.
+      TAG must be set to the version of the build to release.
     preconditions:
-      - sh: test -n "$REGISTRY"
-        msg: "A value for REGISTRY must be provided"
-      - sh: grep "${REGISTRY}" "${XDG_RUNTIME_DIR}/containers/auth.json"
-        msg: "Please use `container-image:auth` to authenticate with the registry"
       - sh: test -n "$TAG"
-        msg: "A value for TAG must be provided"
-      - sh: test -n "$PROJECT"
-        msg: "A value for PROJECT must be provided"
+        msg: "A value for TAG must be provided: the version of the build to release"
+      - sh: test "$TAG" != "${TESTING_TAG}" && test "$TAG" != "${RELEASE_TAG}"
+        msg: "TAG must be a specific version, not `testing` or `latest`"
+      - sh: command -v skopeo
+        msg: "skopeo must be installed"
+      - sh: podman login --get-login "${REGISTRY}"
+        msg: "Please use `container-image:auth` to authenticate with the registry"
     cmds:
-      - podman pull ${REGISTRY}/${PROJECT}/${IMAGE}:${TAG}
-      - podman push ${REGISTRY}/${PROJECT}/${IMAGE}:${TAG} ${REGISTRY}/${PROJECT}/${IMAGE}:latest
+      - |
+        REPO="${REGISTRY}/${PROJECT}/${IMAGE}"
+        SOURCE="${REPO}:${TAG}"
+        echo "Promoting ${SOURCE} to ${REPO}:${RELEASE_TAG}"
+        skopeo inspect --format "Digest: {{`{{.Digest}}`}}" "docker://${SOURCE}"
+        read -p "Press ENTER to continue or Ctrl+C to abort"
+        skopeo copy --all "docker://${SOURCE}" "docker://${REPO}:${RELEASE_TAG}"
 
   container-image:inspect:
     desc: Inspect the OCI container image by opening a shell inside the container.
     preconditions:
       - sh: test -n "$TAG"
         msg: "A value for TAG must be provided"
-      - sh: test -n "$REGISTRY"
-        msg: "A value for REGISTRY must be provided"
-      - sh: test -n "$PROJECT"
-        msg: "A value for PROJECT must be provided"
     cmds:
       - podman run --rm -it ${REGISTRY}/${PROJECT}/${IMAGE}:${TAG} bash
 
@@ -117,20 +125,12 @@ tasks:
     desc: Build the OS image from a container hosted in the public registry using kickstart.
     env:
       TAG: latest
-      PROJECT: playtron-os
-      REGISTRY: ghcr.io
-      IMAGE: playtron-os
+      # Only needed to pull a private image: base64 of "user:password", as in a containers auth.json.
       REGISTRY_TOKEN:
     dir: kickstart
     preconditions:
       - sh: test "$EUID" == 0
         msg: "This task must be run as root"
-      - sh: test -n "$REGISTRY"
-        msg: "A value for REGISTRY must be provided"
-      - sh: test -n "$PROJECT"
-        msg: "A value for PROJECT must be provided"
-      - sh: test -n "$IMAGE"
-        msg: "A value for IMAGE must be provided"
     cmds:
       - cat playtron-os_kickstart.cfg.template | envsubst '${REGISTRY} ${REGISTRY_TOKEN} ${PROJECT} ${IMAGE} ${TAG}' > playtron-os_kickstart.cfg
       - if command -v setenforce &> /dev/null; then sudo setenforce 0; fi
@@ -143,12 +143,8 @@ tasks:
     preconditions:
       - sh: test "$EUID" == 0
         msg: "This task must be run as root"
-      - sh: test -n "$REGISTRY"
-        msg: "A value for REGISTRY must be provided"
-      - sh: test -n "$PROJECT"
-        msg: "A value for PROJECT must be provided"
-      - sh: test -n "$IMAGE"
-        msg: "A value for IMAGE must be provided"
+      - sh: test -n "$TAG"
+        msg: "A value for TAG must be provided"
     env:
       BOOTC_IMAGE: ghcr.io/playtron-os/bootc-image-builder:latest
     cmds:
@@ -225,14 +221,6 @@ tasks:
   repo:archive:
     desc: "Archive exact RPM versions used in the container image"
     preconditions:
-      - sh: test -n "{{.REGISTRY}}"
-        msg: "A value for REGISTRY must be provided"
-      - sh: grep "{{.REGISTRY}}" "${XDG_RUNTIME_DIR}/containers/auth.json"
-        msg: "Please use `container-image:auth` to authenticate with the registry"
-      - sh: test -n "{{.PROJECT}}"
-        msg: "A value for PROJECT must be provided"
-      - sh: test -n "{{.IMAGE}}"
-        msg: "A value for IMAGE must be provided"
       - sh: test -n "{{.TAG}}"
         msg: "A value for TAG must be provided"
       - sh: test -n "{{.ARCH}}"
@@ -242,62 +230,9 @@ tasks:
       - podman run -it -v $(pwd):/output {{.REGISTRY}}/{{.PROJECT}}/{{.IMAGE}}:{{.TAG}} /output/scripts/archive-rpms.sh {{.TAG}} 2> /dev/stdout | tee ./repo-archive-{{.TAG}}.log
       - aws s3 sync ./repo-archive-{{.TAG}}/ s3://playtron-dev2-global-os-public/repos/playtron-gameos-{{.TAG}}/{{.ARCH}}/
 
-  public:auth:
-    desc: Authenticate with the GitHub container registry.
-    preconditions:
-      - sh: test -n "$GITHUB_USER"
-        msg: "A value for GITHUB_USER must be provided"
-      - sh: test -n "$GITHUB_TOKEN"
-        msg: "A value for GITHUB_TOKEN must be provided"
-    cmds:
-      - echo $GITHUB_TOKEN | podman login ghcr.io -u $GITHUB_USER --password-stdin
-
-  public:push:
-    desc: Publish the container to the public registry.
-    preconditions:
-      - sh: test -n "$REGISTRY"
-        msg: "A value for REGISTRY must be provided"
-      - sh: grep "${REGISTRY}" "${XDG_RUNTIME_DIR}/containers/auth.json"
-        msg: "Please use `container-image:auth` to authenticate with the registry"
-      - sh: grep "ghcr.io" "${XDG_RUNTIME_DIR}/containers/auth.json"
-        msg: "Please use `public:auth` to authenticate with the GitHub registry"
-      - sh: test -n "$PROJECT"
-        msg: "A value for PROJECT must be provided"
-      - sh: test -n "$TAG"
-        msg: "A value for TAG must be provided"
-    cmds:
-      - podman pull ${REGISTRY}/${PROJECT}/${IMAGE}:${TAG}
-      - podman push ${REGISTRY}/${PROJECT}/${IMAGE}:${TAG} ghcr.io/playtron-os/${PUBLIC_IMAGE}:${TAG}
-
-  public:release:
-    desc: Publish the container to the public registry with the tag 'latest'.
-    preconditions:
-      - sh: test -n "$REGISTRY"
-        msg: "A value for REGISTRY must be provided"
-      - sh: grep "${REGISTRY}" "${XDG_RUNTIME_DIR}/containers/auth.json"
-        msg: "Please use `container-image:auth` to authenticate with the registry"
-      - sh: grep "ghcr.io" "${XDG_RUNTIME_DIR}/containers/auth.json"
-        msg: "Please use `public:auth` to authenticate with the GitHub registry"
-      - sh: test -n "$PROJECT"
-        msg: "A value for PROJECT must be provided"
-      - sh: test -n "$TAG"
-        msg: "A value for TAG must be provided"
-    cmds:
-      - podman pull ${REGISTRY}/${PROJECT}/${IMAGE}:${TAG}
-      - podman push ${REGISTRY}/${PROJECT}/${IMAGE}:${TAG} ghcr.io/playtron-os/${PUBLIC_IMAGE}:${TAG}
-      - podman push ${REGISTRY}/${PROJECT}/${IMAGE}:${TAG} ghcr.io/playtron-os/${PUBLIC_IMAGE}:latest
-
   package-list:
     desc: Generate a list of packages that are installed in a remote container without version numbers
     preconditions:
-      - sh: test -n "$REGISTRY"
-        msg: "A value for REGISTRY must be provided"
-      - sh: grep "${REGISTRY}" "${XDG_RUNTIME_DIR}/containers/auth.json"
-        msg: "Please use `container-image:auth` to authenticate with the registry"
-      - sh: grep "${REGISTRY}" "${XDG_RUNTIME_DIR}/containers/auth.json"
-        msg: "Please use `container-image:auth` to authenticate with the registry"
-      - sh: test -n "$PROJECT"
-        msg: "A value for PROJECT must be provided"
       - sh: test -n "$TAG"
         msg: "A value for TAG must be provided"
     cmds:
@@ -307,14 +242,6 @@ tasks:
   package-list:versioned:
     desc: Generate a list of packages that are installed in a remote container with version numbers
     preconditions:
-      - sh: test -n "$REGISTRY"
-        msg: "A value for REGISTRY must be provided"
-      - sh: grep "${REGISTRY}" "${XDG_RUNTIME_DIR}/containers/auth.json"
-        msg: "Please use `container-image:auth` to authenticate with the registry"
-      - sh: grep "${REGISTRY}" "${XDG_RUNTIME_DIR}/containers/auth.json"
-        msg: "Please use `container-image:auth` to authenticate with the registry"
-      - sh: test -n "$PROJECT"
-        msg: "A value for PROJECT must be provided"
       - sh: test -n "$TAG"
         msg: "A value for TAG must be provided"
     cmds:
@@ -324,8 +251,6 @@ tasks:
   package-list:local:versioned:
     desc: Generate a list of packages that are installed in a local container with version numbers
     preconditions:
-      - sh: test -n "$PROJECT"
-        msg: "A value for PROJECT must be provided"
       - sh: test -n "$TAG"
         msg: "A value for TAG must be provided"
     cmds:
