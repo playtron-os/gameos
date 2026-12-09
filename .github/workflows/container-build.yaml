@@ -1,9 +1,8 @@
 name: Build unstable container image
 env:
-  IMAGE: playtronos
-  REGISTRY: ${{ secrets.REGISTRY }}
-  REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
-  PROJECT: ${{ secrets.PROJECT }}
+  IMAGE: playtron-os
+  REGISTRY_USER: ${{ github.actor }}
+  REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
   TMPDIR: /home/runner/.local/tmp
 
@@ -19,6 +18,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
   container-image:

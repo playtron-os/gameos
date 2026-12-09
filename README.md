@@ -84,21 +84,21 @@ $ go-task container-image:build:unstable
 $ go-task container-image:build:stable
 ```
 
-Optionally authenticate to a container registry.
+Optionally authenticate to the container registry. Images are pushed to and pulled from `ghcr.io/playtron-os/playtron-os` by default; set `REGISTRY`, `PROJECT` and `IMAGE` to use a different repository. For GHCR, use a GitHub username and a token with the `write:packages` scope.
 
 ```
-$ export REGISTRY=ghcr.io
-$ export PROJECT=playtron-os
-$ export IMAGE=playtron-os
-$ export REGISTRY_TOKEN="replace-me"
+$ export REGISTRY_USER="replace-me"
+$ export REGISTRY_PASSWORD="replace-me"
 $ go-task container-image:auth
 ```
 
-Push the image to a container registry and either create a `:testing` tag or a `:latest` tag automatically.
+Push the image to the container registry. It is tagged with its version and with `:testing` for QA.
 
 ```
 $ go-task container-image:push
 ```
+
+Once QA has approved a build, release it by tagging it as `:latest`. Set `TAG` to the version of the build to release.
 
 ```
 $ go-task container-image:release

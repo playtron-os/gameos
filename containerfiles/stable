@@ -1,4 +1,4 @@
-FROM registry.playtron.one/internal/playtronos:1.3.2-stable-base
+FROM ghcr.io/playtron-os/playtron-os:1.3.2-stable-base
 
 # Set OS version
 COPY rootfs/usr/lib/os-release-playtron /usr/lib/
